@@ -134,15 +134,26 @@ def _port_rule(raw):
         grpc = [_grpc_rule(item) for item in _items(raw["grpc"], 1, MAX_L7)]
     if http is not None and grpc is not None:
         _fail()
-    if http is not None and protocol != "TCP":
+    if (http is not None or grpc is not None) and protocol != "TCP":
         _fail()
     return {"port": port, "protocol": protocol, "http": http, "grpc": grpc}
+
+
+def _unique_ports(ports):
+    """Reject repeated (port, protocol) combinations inside one rule."""
+    seen = set()
+    for entry in ports:
+        key = (entry["port"], entry["protocol"])
+        if key in seen:
+            _fail()
+        seen.add(key)
+    return ports
 
 
 def _allow_rule(raw):
     _mapping(raw, ("peers", "ports"))
     peers = [_selector(item) for item in _items(raw["peers"], 1, MAX_PEERS)]
-    ports = [_port_rule(item) for item in _items(raw["ports"], 1, MAX_PORTS)]
+    ports = _unique_ports([_port_rule(item) for item in _items(raw["ports"], 1, MAX_PORTS)])
     return {"peers": peers, "ports": ports}
 
 
@@ -154,10 +165,10 @@ def _deny_rule(raw):
     ports = []
     for item in _items(raw["ports"], 1, MAX_PORTS):
         _mapping(item, ("port", "protocol"))
-        ports.append({"port": _port(item["port"]), "protocol": item["protocol"]})
         if item["protocol"] not in PROTOCOLS:
             _fail()
-    return {"direction": raw["direction"], "peers": peers, "ports": ports}
+        ports.append({"port": _port(item["port"]), "protocol": item["protocol"]})
+    return {"direction": raw["direction"], "peers": peers, "ports": _unique_ports(ports)}
 
 
 def profile():
@@ -185,7 +196,7 @@ def compile_policy(document):
     ingress = [_allow_rule(item) for item in _items(raw["ingress"], 0, MAX_RULES)]
     egress = [_allow_rule(item) for item in _items(raw["egress"], 0, MAX_RULES)]
     deny = [_deny_rule(item) for item in _items(raw["deny"], 0, MAX_DENY)]
-    if not 1 <= len(ingress) + len(egress) <= MAX_RULES + 1:
+    if not 1 <= len(ingress) + len(egress) <= MAX_RULES:
         _fail()
     return {
         "state": "parsed",
@@ -222,26 +233,30 @@ def resolve_endpoints(parsed, inventory):
     ids = [item["id"] for item in endpoints]
     if len(set(ids)) != len(ids):
         _fail()
-    targets = sorted((item["id"] for item in endpoints if _matches(parsed["selector"], item["labels"])), reverse=True)
+    targets = sorted(
+        item["id"] for item in endpoints if _matches(parsed["selector"], item["labels"])
+    )
     if not targets:
         _fail()
-    resolved = []
-    for direction in ("ingress", "egress"):
-        out = []
-        for rule in parsed[direction]:
-            peers = []
-            for selector in rule["peers"]:
-                matched = sorted(item["id"] for item in endpoints if _matches(selector, item["labels"]))
-                peers.append(matched)
-            out.append({"peers": peers, "ports": rule["ports"]})
-        resolved.append(out)
-    deny = []
-    for rule in parsed["deny"]:
+
+    def freeze(rule):
         peers = []
         for selector in rule["peers"]:
-            matched = sorted(item["id"] for item in endpoints if _matches(selector, item["labels"]))
+            matched = sorted(
+                item["id"] for item in endpoints if _matches(selector, item["labels"])
+            )
+            if not matched:
+                _fail()
             peers.append(matched)
-        deny.append({"direction": rule["direction"], "peers": peers, "ports": rule["ports"]})
+        return {"peers": peers, "ports": rule["ports"]}
+
+    resolved = [
+        [freeze(rule) for rule in parsed[direction]]
+        for direction in ("ingress", "egress")
+    ]
+    deny = [
+        {"direction": rule["direction"], **freeze(rule)} for rule in parsed["deny"]
+    ]
     return {
         "state": "resolved",
         "stage": "resolve",
@@ -291,11 +306,16 @@ def _http_match(rules, request):
     host = request.get("host", "")
     if method not in METHODS or not isinstance(path, str) or not path.startswith("/"):
         _fail()
+    if not isinstance(host, str):
+        _fail()
+    host = host.lower()
     for rule in rules:
         if rule["method"] != method:
             continue
+        if rule["host"] and rule["host"] != host:
+            continue
         if rule["wildcard"]:
-            if path == rule["path"]:
+            if path.startswith(rule["base"]):
                 return True
         elif path == rule["path"]:
             return True
@@ -404,7 +424,7 @@ def authorize_request(compiled, request):
     for rule in compiled["deny"]:
         if rule["direction"] != direction:
             continue
-        if peer in _flatten(rule["peers"]):
+        if peer not in _flatten(rule["peers"]):
             continue
         if _port_match(rule["ports"], req["port"], req["protocol"]) is None:
             continue
@@ -416,7 +436,7 @@ def authorize_request(compiled, request):
         if entry is None:
             continue
         if not _l7_match(entry, req):
-            continue
+            return _denied(compiled, "l7")
         return {
             "state": "allowed",
             "stage": "verdict",
